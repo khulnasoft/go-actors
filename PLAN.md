@@ -1,7 +1,9 @@
 # Goactors — Deep Analysis, Advanced Features & Performance Roadmap
 
-> Version 1.2 — authored from a full source audit of `actor`, `ringbuffer`, `safemap`,
+> Version 1.3 — authored from a full source audit of `actor`, `ringbuffer`, `safemap`,
 > `remote`, and `cluster` packages. §8 records measured results from Phases 1 and 2.
+> v1.3 re-audited against `master@95ea2a9` (2026-12-14): implementation status is now
+> annotated inline (§3, §4, §6) and new findings §4.6–§4.8 were added.
 
 ---
 
@@ -15,8 +17,9 @@ writers.
 The engine is **not** "blazingly fast" yet in the way its README claims for a distributed
 setting: the headline 611k msg/s (`make bench`) comes from **10 separate engines**, each
 with its own registry and inboxes. Concurrency is achieved by *scaling out across engines*,
-not by scaling *within* a single shared dispatch. There is headroom of roughly **2–5x** on a
-single engine before contention on the shared mutexed structures becomes the ceiling.
+not by scaling *within* a single shared dispatch. ~~There is headroom of roughly **2–5x**~~
+*(v1.3: Phases 1–2 have since shipped — middleware memoization, MPSC inbox, COW registry —
+so the remaining single-engine headroom is smaller; see §8.2/§8.4 for measured deltas.)*
 
 This document contains:
 
@@ -71,7 +74,11 @@ many-senders-to-one-actor pattern this serializes every enqueue.
 Ranked by estimated impact on the latency/throughput envelope. Each includes evidence
 (`file:line`).
 
-### 3.1 P0 — Middleware chain rebuilt per message  (_alloc hot spot_)
+### 3.1 P0 — Middleware chain rebuilt per message  (_alloc hot spot_) — ✅ DONE
+
+> **Status (v1.3):** implemented. The chain is resolved once in `Start()` into
+> `process.receive` (`actor/process.go`); `invokeMsg` calls `p.receive(p.context)`.
+> See §8.1.
 
 `actor/process.go:115-119` and `process.go:131,135,205`:
 
@@ -89,7 +96,12 @@ even though the chain never changes after spawn.
 **Fix:** resolve the middleware chain **once** in `Start()` and store the composed
 `ReceiveFunc` on the process (`p.context.receive`). Middleware becomes zero cost after setup.
 
-### 3.2 P0 — Ring buffer runs as a mutex-protected, dynamic ring
+### 3.2 P0 — Ring buffer runs as a mutex-protected, dynamic ring — ✅ DONE
+
+> **Status (v1.3):** implemented via `mpsc/` (Vyukov MPSC queue, wait-free `Push`,
+> batched `PopBatch` drain). `actor/inbox.go` no longer uses `ringbuffer`.
+> The `ringbuffer` package remains in-tree (benchmarks only) and can be retired
+> once nothing references it. Caveat: the queue is **unbounded** — see §4.4/§4.7.
 
 `ringbuffer/ringbuffer.go` — single `sync.Mutex` guards `head`, `tail`, and growth. Growth
 (`Push` when full → realloc + copy, `ringbuffer.go:34-48`) can stall producers and threatens
@@ -102,7 +114,13 @@ predictable latency. Growth also occurs frequently at the default `inboxSize=102
 2. Keep the mutex but **pre-grow** and use power-of-2 sizes with a `bitmask mod` to avoid the
    `%` (integer div) even when growth is retained.
 
-### 3.3 P2 — `Registry` is a single global RWMutex map
+### 3.3 P2 — `Registry` is a single global RWMutex map — ✅ DONE
+
+> **Status (v1.3):** implemented. `registry.go` now publishes an immutable
+> `registrySnapshot` via `atomic.Pointer` (lock-free reads); writes clone under a
+> short mutex. Request/response mailboxes were moved to a separate `responses`
+> table so churn doesn't copy the snapshot. See §8.4.
+> Residual: see new finding §4.6 (response lookups still take the write mutex).
 
 `actor/registry.go` — every `Send` does a `get` (`RLock`). Every spawn/stop does an `Lock`.
 On a large actor population, the global lock becomes a contention point and, on a single
@@ -111,7 +129,13 @@ engine, a theoretical hot spot.
 **Fix:** striped sharded map (e.g. 64 shards by `pid.ID` hash) or an `atomic.Pointer`-based
 read-mostly table with copy-on-write. Given reads ≫ writes, **COW map** is lowest-latency.
 
-### 3.4 P2 — `Response` per request allocates a PID, channel and registry entry
+### 3.4 P2 — `Response` per request allocates a PID, channel and registry entry — ◐ PARTIAL
+
+> **Status (v1.3):** partially implemented. `response.go` now uses an atomic
+> sequence counter for mailbox IDs (no `rand.Intn` per request) and responses are
+> routed through the dedicated `responses` table, not the COW snapshot.
+> Still open: the request-id → waiter table (no registry `Processer` entry at all),
+> and `sync.Pool` reuse of `Response`/channel allocations.
 
 `actor/response.go:18` — each `Engine.Request` creates a `chan any`, a random `PID`, registers
 it in the registry, and removes it on `Result()`. For request-heavy workloads this is a
@@ -149,17 +173,37 @@ Uncovered during the audit. Separate from pure performance.
   races inside `github.com/grandcat/zeroconf` (`Server.shutdown` vs `Server.recv6/recv4`).
   It is flaky (passes in isolation, fails under close timing). The race lives in the
   dependency. **Mitigation:** the shutdown patch or remove zeroconf (see §5.3).
-- **4.2 — `tryRestart` blocks the process goroutine (`process.go:182`).** `time.Sleep` in the
+  **Status (v1.3):** still open — `selfmanaged.go` still uses zeroconf; `ConsulProvider`
+  exists but is opt-in via `Config.WithProvider`, not the default.
+- **4.2 — `tryRestart` blocks the process goroutine (`process.go`).** `time.Sleep` in the
   restart path means a restarting actor blocks its dispatch for `RestartDelay`; children
   poison synchronously in `cleanup`. Acceptable, but a watchdog/backoff executor would decouple.
-- **4.3 — `SendRepeat.Stop()` is panic-prone.** `engine/engine.go:188` `close(sr.cancelch)`
-  panics on double-stop. Single-flight guard needed.
-- **4.4 — Unbounded inbox growth.** With no overflow policy, a slow consumer with an eager
-  producer can grow the ring buffer without bound (`Push` always grows). A **drop /
-  dead-letter / backpressure** policy is needed (§5).
-- **4.5 — `Dev-zero` PID address equality check** (`engine.go:277`) — relies on string compare;
-  correct today but a churn/uid alias could collide across two processes on the same host.
-  Consider a per-engine monotonically increasing `processID`.
+  **Status (v1.3):** still open.
+- **4.3 — `SendRepeat.Stop()` is panic-prone.** `engine/engine.go` `close(sr.cancelch)`
+  panics on double-stop (and on concurrent `Stop` calls). Single-flight guard needed.
+  **Status (v1.3):** confirmed still present — `Stop()` is an unguarded `close`.
+- **4.4 — Unbounded inbox growth.** `mpsc.Queue` is explicitly unbounded; a slow consumer
+  with an eager producer grows memory without limit. A **drop / dead-letter /
+  backpressure** policy is needed (§5). **Status (v1.3):** still open — see §4.7.
+- **4.5 — PID address equality check** (`engine.go` `isLocalMessage`) — relies on string
+  compare; correct today but a churn/uid alias could collide across two processes on the
+  same host. Consider a per-engine monotonically increasing `processID`.
+  **Status (v1.3):** still open.
+- **4.6 — Response lookups take the registry write mutex (new in v1.3).**
+  `Registry.get()` resolves `pid.isResponse()` entries under `r.mu.Lock()` — the same
+  mutex that serializes spawn/remove snapshot clones. Every request *reply* delivery
+  therefore contends with registry writes on the hot path. Fix: give `responses` its own
+  `sync.RWMutex` (or `atomic.Pointer` map) so reply routing is lock-free like actor
+  lookups.
+- **4.7 — `WithInboxSize` / `NewInbox(size)` is dead configuration (new in v1.3).**
+  `NewInbox` accepts `size` but ignores it — the MPSC queue has no capacity. Users
+  setting `WithInboxSize` get a false sense of a bounded mailbox. Either implement a
+  real bound (see §5-A3) or deprecate the option.
+- **4.8 — Response PID namespace can collide with user actors (new in v1.3, minor).**
+  Response mailboxes use IDs of the form `response/<seq36>` in the same registry ID
+  space as user actors. A user actor spawned with kind `response` could shadow or be
+  shadowed by a mailbox. Low likelihood; consider a reserved prefix that `Spawn`
+  rejects.
 
 ---
 
@@ -175,6 +219,15 @@ Uncovered during the audit. Separate from pure performance.
 
 ### Theme A2 — Supervision & Lifecycle (**P1**)
 
+> **⚠ v1.3 caveat:** a supervision/retry feature set (`SupervisionPolicy`,
+> `RestartPolicy`, `EnableHealthCheck`, `Retries`/`MaxRetries`, `ActorUnhealthyEvent`)
+> previously existed in this codebase and was **deliberately removed** in commit
+> `f31b9b0` ("feat: enhance ringbuffer…") at the same time the perf refactor landed.
+> The abandoned `context` branch attempted to revive it and was rejected. Re-adding
+> any of this requires an explicit product decision and a fresh port onto the
+> current `process.go`/`inbox.go`/`registry.go` architecture — do not merge the old
+> branch.
+
 - **Supervision policies per relationship**: define `OneForOne`, `OneForAll`, `RestForOne`
   strategies; a parent decides on `ActorRestartedEvent`/`ActorMaxRestartsExceededEvent`.
 - **Supervisor tree tests** and a `Failed`/`Escalate` error type.
@@ -188,6 +241,12 @@ Uncovered during the audit. Separate from pure performance.
 - **Dead-letter observable**: a `DeadLetterEvent` API for monitoring (partially exists).
 
 ### Theme A4 — Timers / Scheduling Abstraction (**P2**)
+
+> **Status (v1.3):** partially exists. `actor/inbox.go` already defines a
+> `Scheduler` interface (`Schedule(fn)`, `Throughput()`) with a `goscheduler`
+> implementation — the seam is in place. What remains is a real alternative
+> implementation (timer wheel / batched dispatcher) and making `SendRepeat` use it
+> instead of goroutine+ticker per repeater (§3.6).
 
 - Introduce `actor.Scheduler` as a first-class pluggable interface so users can provide a
   timer wheel or a batched concurrency model to back `Schedule`, replacing the
@@ -207,18 +266,18 @@ Uncovered during the audit. Separate from pure performance.
 
 ## 6. Execution Roadmap (Phased)
 
-| Phase | Focus | Activities | Effort | Est. single-engine perf | Risk |
-|------|-------|-----------|--------|------------------------|------|
-| **0** | Bench correctness | Fix bench harness so THROUGHPUT reflects ONE engine; add listener. | S | baseline | L |
-| **1** | Hot path (alloc) | §3.1 middleware memoize; §3.2 lock-free inbox | M | +40–80% | M |
-| **2** | Registry scaling | §3.3 COW/sharded registry; §3.4 response mailbox | M | +10–25% | M |
-| **3** | Inbox policy | §4.4, §5-A3 (backpressure, drop, priority) | M | latency stability | M |
-| **4** | Supervision & naming | §5 A1-A2 | L | — | L |
-| **5** | Cluster hardening | §4.1 zeroconf→member registry + §5 A5 | L | (dist.) | H |
+| Phase | Focus | Activities | Effort | Est. single-engine perf | Risk | Status (v1.3) |
+|------|-------|-----------|--------|------------------------|------|---------------|
+| **0** | Bench correctness | Fix bench harness so THROUGHPUT reflects ONE engine; add listener. | S | baseline | L | ◐ micro-benchmarks added (`_bench/micro_test.go`); `main.go` still aggregates 10 engines |
+| **1** | Hot path (alloc) | §3.1 middleware memoize; §3.2 lock-free inbox | M | +40–80% | M | ✅ shipped (§8.1–8.2) |
+| **2** | Registry scaling | §3.3 COW/sharded registry; §3.4 response mailbox | M | +10–25% | M | ✅ shipped (§8.4); §3.4 pooling/waiter-table still open |
+| **3** | Inbox policy | §4.4, §4.7, §5-A3 (backpressure, drop, priority) — incl. making `WithInboxSize` real or removing it | M | latency stability | M | **← next** |
+| **4** | Supervision & naming | §5 A1-A2 | L | — | L | ⚠ blocked on product decision (see §5-A2 caveat) |
+| **5** | Cluster hardening | §4.1 zeroconf→member registry + §5 A5 | L | (dist.) | H | open; ConsulProvider exists, opt-in only |
 
-**Recommended first 2 weeks (do high-velocity, measurable wins):**
-1. Phase 1: lock-free SPSC queue + middleware memoize → a benchmark before/after.
-2. Phase 2: COW registry + response mailbox, measure again.
+**Recommended next (v1.3 — Phases 1–2 already shipped):**
+1. Phase 3: bounded mailbox / backpressure policies (§4.4, §4.7, §5-A3).
+2. Cheap correctness fixes first: §4.3 `SendRepeat.Stop` guard, §4.6 response-table locking.
 
 ---
 
@@ -320,5 +379,26 @@ improvement validated for correctness rather than a single-core latency shift.
 
 ### 8.5 Next (Phase 3+)
 
-- §5/A3 backpressure & bounded-mailbox policies.
+- §5/A3 backpressure & bounded-mailbox policies (now also covers the dead
+  `WithInboxSize` knob — §4.7).
 - §3.4 full response-object pooling + request-id waiter (beyond sequence IDs).
+- §4.6 response-table locking (cheap win, do alongside Phase 3).
+- §4.3 `SendRepeat.Stop` single-flight guard (trivial fix, any phase).
+
+### 8.6 Audit refresh (v1.3, master@95ea2a9)
+
+Re-verified every open finding against current source:
+
+- **Confirmed fixed:** §3.1 (middleware memoized into `process.receive`),
+  §3.2 (`mpsc` queue in `inbox.go`), §3.3 (COW registry + isolated `responses` table).
+- **Confirmed open:** §4.1–§4.5 all still reproduce as described; §4.3 is a one-line
+  `close` with no guard.
+- **New findings:** §4.6 (response lookups share the registry write mutex),
+  §4.7 (`WithInboxSize` is ignored — the MPSC queue is unbounded), §4.8 (response
+  PID prefix collision, minor).
+- **Conflict flagged:** the supervision/health-check/retry feature set was removed
+  in `f31b9b0`; the `context` branch that tried to revive it was reviewed and
+  abandoned (it did not compile and targeted the pre-refactor architecture). Theme
+  A2 is blocked pending an explicit decision — see §5-A2.
+- **Recommended next:** Phase 3 (bounded mailbox / backpressure) plus the two cheap
+  correctness fixes §4.3 and §4.6.
