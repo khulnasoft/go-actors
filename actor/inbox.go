@@ -45,24 +45,100 @@ type Inboxer interface {
 	Count() int
 }
 
+// OverflowPolicy defines what happens when a bounded inbox is full.
+type OverflowPolicy int
+
+const (
+	// OverflowUnbounded never drops messages; the inbox size is ignored.
+	OverflowUnbounded OverflowPolicy = iota
+	// OverflowBlock applies backpressure: Send blocks until capacity frees up.
+	OverflowBlock
+	// OverflowDropNewest drops the incoming message.
+	OverflowDropNewest
+	// OverflowDropOldest drops the oldest queued message to make room.
+	OverflowDropOldest
+	// OverflowDeadletter drops the incoming message and reports it as a
+	// DeadLetterEvent on the engine's event stream.
+	OverflowDeadletter
+)
+
 type Inbox struct {
 	rb         *mpsc.Queue[Envelope]
 	proc       Processer
 	scheduler  Scheduler
 	procStatus int32
 	batch      []Envelope
+	maxPending int64
+	overflow   OverflowPolicy
+	onDrop     func(Envelope)
+	pending    atomic.Int64
+	dropOldest atomic.Int64
 }
 
-func NewInbox(size int) *Inbox {
+// NewInbox returns an Inbox. If size > 0 the inbox is bounded to size pending
+// messages and overflow defaults to OverflowDeadletter unless an explicit
+// OverflowPolicy is given. A size of 0 (or negative) means unbounded.
+func NewInbox(size int, policies ...OverflowPolicy) *Inbox {
+	overflow := OverflowUnbounded
+	if len(policies) > 0 {
+		overflow = policies[0]
+	}
+	if size > 0 && overflow == OverflowUnbounded {
+		overflow = OverflowDeadletter
+	}
+	maxPending := int64(size)
+	if overflow == OverflowUnbounded {
+		maxPending = 0
+	}
 	return &Inbox{
 		rb:         mpsc.New[Envelope](),
 		scheduler:  NewScheduler(defaultThroughput),
 		procStatus: stopped,
 		batch:      make([]Envelope, 0, messageBatchSize),
+		maxPending: maxPending,
+		overflow:   overflow,
 	}
 }
 
 func (in *Inbox) Send(msg Envelope) {
+	// Poison pills are control messages and must never be dropped or blocked.
+	_, isPill := msg.Msg.(poisonPill)
+	if in.maxPending > 0 && !isPill {
+		for {
+			if n := in.pending.Add(1); n <= in.maxPending {
+				break
+			} else {
+				in.pending.Add(-1)
+			}
+			switch in.overflow {
+			case OverflowBlock:
+				runtime.Gosched()
+				continue
+			case OverflowDropNewest:
+				return
+			case OverflowDeadletter:
+				if in.onDrop != nil {
+					in.onDrop(msg)
+				}
+				return
+			case OverflowDropOldest:
+				// Accept the new message anyway; the consumer will skip
+				// dropOldest oldest messages instead of delivering them.
+				in.pending.Add(1)
+				in.dropOldest.Add(1)
+				in.rb.Push(msg)
+				in.schedule()
+				return
+			default:
+				in.pending.Add(1)
+				in.rb.Push(msg)
+				in.schedule()
+				return
+			}
+		}
+	} else {
+		in.pending.Add(1)
+	}
 	in.rb.Push(msg)
 	in.schedule()
 }
@@ -96,7 +172,21 @@ func (in *Inbox) run() {
 			return
 		}
 
+		in.pending.Add(-int64(len(msgs)))
 		in.batch = msgs[:0]
+		// Honor DropOldest: skip the oldest messages that producers asked to
+		// discard when the inbox was full.
+		if d := in.dropOldest.Load(); d > 0 {
+			k := d
+			if k > int64(len(msgs)) {
+				k = int64(len(msgs))
+			}
+			in.dropOldest.Add(-k)
+			msgs = msgs[k:]
+		}
+		if len(msgs) == 0 {
+			continue
+		}
 		in.proc.Invoke(msgs)
 	}
 }

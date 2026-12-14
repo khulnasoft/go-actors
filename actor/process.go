@@ -44,9 +44,18 @@ type process struct {
 func newProcess(e *Engine, opts Opts) *process {
 	pid := NewPID(e.address, opts.Kind+pidSeparator+opts.ID)
 	ctx := newContext(opts.Context, e, pid)
+	inbox := NewInbox(opts.InboxSize, opts.Overflow)
+	inbox.onDrop = func(env Envelope) {
+		// Never re-report dropped DeadLetterEvents: a bounded subscriber
+		// inbox dropping one would otherwise generate another endlessly.
+		if _, ok := env.Msg.(DeadLetterEvent); ok {
+			return
+		}
+		e.BroadcastEvent(DeadLetterEvent{Target: pid, Message: env.Msg, Sender: env.Sender})
+	}
 	p := &process{
 		pid:     pid,
-		inbox:   NewInbox(opts.InboxSize),
+		inbox:   inbox,
 		Opts:    opts,
 		context: ctx,
 		mbuffer: nil,

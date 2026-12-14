@@ -6,7 +6,10 @@ import (
 )
 
 const (
-	defaultInboxSize   = 1024
+	// defaultInboxSize is 0 (unbounded) to preserve the historical behavior:
+	// the inbox size was previously ignored by the MPSC queue. Set a positive
+	// size via WithInboxSize to enable a bounded mailbox.
+	defaultInboxSize   = 0
 	defaultMaxRestarts = 3
 )
 
@@ -23,6 +26,7 @@ type Opts struct {
 	MaxRestarts  int32
 	RestartDelay time.Duration
 	InboxSize    int
+	Overflow     OverflowPolicy
 	Middleware   []MiddlewareFunc
 	Context      context.Context
 }
@@ -62,6 +66,14 @@ func WithRestartDelay(d time.Duration) OptFunc {
 func WithInboxSize(size int) OptFunc {
 	return func(opts *Opts) {
 		opts.InboxSize = size
+	}
+}
+
+// WithOverflowPolicy sets the policy used when a bounded inbox (see
+// WithInboxSize) is full. Defaults to OverflowDeadletter when a size is set.
+func WithOverflowPolicy(policy OverflowPolicy) OptFunc {
+	return func(opts *Opts) {
+		opts.Overflow = policy
 	}
 }
 

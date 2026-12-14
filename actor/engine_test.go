@@ -482,3 +482,39 @@ func TestMultipleStops(t *testing.T) {
 		<-done
 	}
 }
+
+func TestBoundedInboxDeadletterEvent(t *testing.T) {
+	e, err := NewEngine(NewEngineConfig())
+	require.NoError(t, err)
+
+	release := make(chan struct{})
+	// Slow consumer: blocks on the first int so its inbox backs up.
+	pid := e.SpawnFunc(func(c *Context) {
+		switch c.Message().(type) {
+		case int:
+			<-release
+		}
+	}, "slow", WithInboxSize(2))
+
+	deadletters := make(chan DeadLetterEvent, 100)
+	e.SpawnFunc(func(c *Context) {
+		switch m := c.Message().(type) {
+		case Started:
+			c.Engine().Subscribe(c.PID())
+		case DeadLetterEvent:
+			deadletters <- m
+		}
+	}, "monitor")
+
+	for i := 0; i < 10; i++ {
+		e.Send(pid, i)
+	}
+
+	select {
+	case ev := <-deadletters:
+		require.Equal(t, pid, ev.Target)
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected DeadLetterEvent for dropped messages")
+	}
+	close(release)
+}

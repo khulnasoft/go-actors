@@ -181,10 +181,11 @@ Uncovered during the audit. Separate from pure performance.
   **Status (v1.3):** still open.
 - **4.3 — `SendRepeat.Stop()` is panic-prone.** `engine/engine.go` `close(sr.cancelch)`
   panics on double-stop (and on concurrent `Stop` calls). Single-flight guard needed.
-  **Status (v1.3):** confirmed still present — `Stop()` is an unguarded `close`.
+  **Status (v1.3):** ✅ fixed — `Stop()` is guarded by a shared `sync.Once`.
 - **4.4 — Unbounded inbox growth.** `mpsc.Queue` is explicitly unbounded; a slow consumer
   with an eager producer grows memory without limit. A **drop / dead-letter /
-  backpressure** policy is needed (§5). **Status (v1.3):** still open — see §4.7.
+  backpressure** policy is needed (§5). **Status (v1.3):** ✅ addressed — bounded
+  mailboxes shipped in Phase 3 (§8.7); default remains unbounded.
 - **4.5 — PID address equality check** (`engine.go` `isLocalMessage`) — relies on string
   compare; correct today but a churn/uid alias could collide across two processes on the
   same host. Consider a per-engine monotonically increasing `processID`.
@@ -194,11 +195,13 @@ Uncovered during the audit. Separate from pure performance.
   mutex that serializes spawn/remove snapshot clones. Every request *reply* delivery
   therefore contends with registry writes on the hot path. Fix: give `responses` its own
   `sync.RWMutex` (or `atomic.Pointer` map) so reply routing is lock-free like actor
-  lookups.
+  lookups. **Status (v1.3):** ✅ fixed — `responses` now has its own `respMu sync.RWMutex`.
 - **4.7 — `WithInboxSize` / `NewInbox(size)` is dead configuration (new in v1.3).**
   `NewInbox` accepts `size` but ignores it — the MPSC queue has no capacity. Users
   setting `WithInboxSize` get a false sense of a bounded mailbox. Either implement a
   real bound (see §5-A3) or deprecate the option.
+  **Status (v1.3):** ✅ fixed — `WithInboxSize(n>0)` now bounds the mailbox;
+  `defaultInboxSize` is 0 (unbounded) to preserve prior effective behavior.
 - **4.8 — Response PID namespace can collide with user actors (new in v1.3, minor).**
   Response mailboxes use IDs of the form `response/<seq36>` in the same registry ID
   space as user actors. A user actor spawned with kind `response` could shadow or be
@@ -271,13 +274,14 @@ Uncovered during the audit. Separate from pure performance.
 | **0** | Bench correctness | Fix bench harness so THROUGHPUT reflects ONE engine; add listener. | S | baseline | L | ◐ micro-benchmarks added (`_bench/micro_test.go`); `main.go` still aggregates 10 engines |
 | **1** | Hot path (alloc) | §3.1 middleware memoize; §3.2 lock-free inbox | M | +40–80% | M | ✅ shipped (§8.1–8.2) |
 | **2** | Registry scaling | §3.3 COW/sharded registry; §3.4 response mailbox | M | +10–25% | M | ✅ shipped (§8.4); §3.4 pooling/waiter-table still open |
-| **3** | Inbox policy | §4.4, §4.7, §5-A3 (backpressure, drop, priority) — incl. making `WithInboxSize` real or removing it | M | latency stability | M | **← next** |
+| **3** | Inbox policy | §4.4, §4.7, §5-A3 (backpressure, drop, priority) — incl. making `WithInboxSize` real or removing it | M | latency stability | M | ✅ shipped (§8.7); §4.3/§4.6 also fixed |
 | **4** | Supervision & naming | §5 A1-A2 | L | — | L | ⚠ blocked on product decision (see §5-A2 caveat) |
 | **5** | Cluster hardening | §4.1 zeroconf→member registry + §5 A5 | L | (dist.) | H | open; ConsulProvider exists, opt-in only |
 
-**Recommended next (v1.3 — Phases 1–2 already shipped):**
-1. Phase 3: bounded mailbox / backpressure policies (§4.4, §4.7, §5-A3).
-2. Cheap correctness fixes first: §4.3 `SendRepeat.Stop` guard, §4.6 response-table locking.
+**Recommended next (v1.3 — Phases 1–3 shipped, §4.3/§4.6 fixed):**
+1. §3.4 remainder: response-object pooling + request-id waiter table.
+2. Phase 0 remainder: single-engine numbers in `make bench` (`main.go` still aggregates 10 engines).
+3. Phase 4/5 await product decisions (see §5-A2 caveat, §5-A5).
 
 ---
 
@@ -402,3 +406,35 @@ Re-verified every open finding against current source:
   A2 is blocked pending an explicit decision — see §5-A2.
 - **Recommended next:** Phase 3 (bounded mailbox / backpressure) plus the two cheap
   correctness fixes §4.3 and §4.6.
+
+### 8.7 Phase 3 — Implemented (bounded mailbox / overflow policies)
+
+`WithInboxSize(n)` is now real: `actor/inbox.go` tracks pending messages with an
+atomic counter and enforces the bound in `Send`. Overflow behavior is configurable
+via `WithOverflowPolicy` / `NewInbox(size, policy)`:
+
+| Policy | Behavior |
+|--------|----------|
+| `OverflowUnbounded` | default; size ignored (prior behavior) |
+| `OverflowBlock` | sender spins (`runtime.Gosched`) until capacity frees — backpressure |
+| `OverflowDropNewest` | incoming message dropped silently |
+| `OverflowDropOldest` | oldest queued message skipped by the consumer via a drop counter |
+| `OverflowDeadletter` | incoming dropped + `DeadLetterEvent` broadcast (default when bounded) |
+
+Correctness details:
+
+- **Poison pills bypass the bound** — `Stop`/`Poison` can never be dropped or blocked.
+- `DropOldest` is approximate under concurrency (the skip counter is honored by the
+  single consumer); the bound itself is soft by one in-flight batch.
+- Dropped `DeadLetterEvent`s are not re-reported, preventing deadletter storms when a
+  bounded subscriber inbox overflows.
+- `defaultInboxSize` changed 1024 → 0 because the size was previously ignored; this
+  preserves the effective unbounded default. `remote/stream_writer.go` passes
+  `OverflowUnbounded` explicitly since its size argument is a batch-size hint.
+- `Opts.Overflow` / `WithOverflowPolicy` added; `remote.go`'s router
+  (`WithInboxSize(1024*1024)`) is now genuinely bounded at ~1M pending.
+
+Tests: `TestInboxBounded{DropNewest,Deadletter,DropOldest,Block}`,
+`TestInboxUnboundedIgnoresSize`, `TestBoundedInboxDeadletterEvent` (end-to-end
+deadletter broadcast). Full suite passes under `-race`; micro-benchmarks unchanged
+(~78ns send, ~3.1µs ping).

@@ -39,7 +39,7 @@ func newStreamWriter(e *actor.Engine, rpid *actor.PID, address string, tlsConfig
 		writeToAddr: address,
 		engine:      e,
 		routerPID:   rpid,
-		inbox:       actor.NewInbox(streamWriterBatchSize),
+		inbox:       actor.NewInbox(streamWriterBatchSize, actor.OverflowUnbounded),
 		pid:         actor.NewPID(e.Address(), "stream"+"/"+address),
 		serializer:  ProtoSerializer{},
 		tlsConfig:   tlsConfig,
