@@ -185,3 +185,12 @@ func TestInboxUnboundedIgnoresSize(t *testing.T) {
 	fillWithoutConsumer(t, inbox, 100, "m")
 	require.Equal(t, 100, inbox.Count())
 }
+
+// An explicit OverflowUnbounded policy must be honored even when a size is
+// given; the Deadletter default only applies when no policy is specified.
+// Regression test: the remote streamWriter relies on this to stay unbounded.
+func TestInboxExplicitUnboundedPolicy(t *testing.T) {
+	inbox := NewInbox(4, OverflowUnbounded)
+	fillWithoutConsumer(t, inbox, 100, "m")
+	require.Equal(t, 100, inbox.Count())
+}

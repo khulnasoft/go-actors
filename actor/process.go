@@ -44,7 +44,15 @@ type process struct {
 func newProcess(e *Engine, opts Opts) *process {
 	pid := NewPID(e.address, opts.Kind+pidSeparator+opts.ID)
 	ctx := newContext(opts.Context, e, pid)
-	inbox := NewInbox(opts.InboxSize, opts.Overflow)
+	// Only forward an explicit overflow policy; a zero-value (Unbounded)
+	// opts.Overflow lets NewInbox apply the bounded-mailbox Deadletter
+	// default for WithInboxSize.
+	var inbox *Inbox
+	if opts.Overflow == OverflowUnbounded {
+		inbox = NewInbox(opts.InboxSize)
+	} else {
+		inbox = NewInbox(opts.InboxSize, opts.Overflow)
+	}
 	inbox.onDrop = func(env Envelope) {
 		// Never re-report dropped DeadLetterEvents: a bounded subscriber
 		// inbox dropping one would otherwise generate another endlessly.

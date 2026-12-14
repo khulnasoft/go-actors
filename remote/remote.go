@@ -104,7 +104,9 @@ func (r *Remote) Start(e *actor.Engine) error {
 
 	r.streamRouterPID = r.engine.Spawn(
 		newStreamRouter(r.engine, r.config.TLSConfig, r.config.BuffSize),
-		"router", actor.WithInboxSize(1024*1024))
+		// The router is internal control-plane: its inbox must stay
+		// unbounded so remote sends are never dropped under load.
+		"router")
 	slog.Debug("server started", "listenAddr", r.addr)
 	r.stopWg = &sync.WaitGroup{}
 	r.stopWg.Add(1)

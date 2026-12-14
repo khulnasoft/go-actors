@@ -166,13 +166,13 @@ func (b *Benchmark) sendMessages(d time.Duration) error {
 	// Wait for in-flight messages to be delivered. Remote (dRPC) delivery
 	// lags the send storm, so poll until counts match instead of sleeping
 	// a fixed interval.
-	drainDeadline := time.Now().Add(15 * time.Second)
+	drainDeadline := time.Now().Add(120 * time.Second)
 	for sendCount.Load() != receiveCount.Load() && time.Now().Before(drainDeadline) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	// compare the global send count with the receive count
 	if sendCount.Load() != receiveCount.Load() {
-		return fmt.Errorf("send count and receive count does not match: %d != %d", sendCount.Load(), receiveCount.Load())
+		return fmt.Errorf("send count and receive count does not match: %d != %d (deadletters: %d)", sendCount.Load(), receiveCount.Load(), deadLetters.Load())
 	}
 	return nil
 }

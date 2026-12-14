@@ -273,17 +273,16 @@ Uncovered during the audit. Separate from pure performance.
 
 | Phase | Focus | Activities | Effort | Est. single-engine perf | Risk | Status (v1.3) |
 |------|-------|-----------|--------|------------------------|------|---------------|
-| **0** | Bench correctness | Fix bench harness so THROUGHPUT reflects ONE engine; add listener. | S | baseline | L | ✅ `BENCH_ENGINES=1` single-engine mode works (~1.9M msg/s local); drain-wait replaces fixed 1s sleep; distributed mode still can't drain large storms (§8.8) |
+| **0** | Bench correctness | Fix bench harness so THROUGHPUT reflects ONE engine; add listener. | S | baseline | L | ✅ `BENCH_ENGINES=1` single-engine mode works (~1.9M msg/s local); drain-wait replaces fixed 1s sleep; distributed mode verified lossless ~1.7M msg/s (§8.8) |
 | **1** | Hot path (alloc) | §3.1 middleware memoize; §3.2 lock-free inbox | M | +40–80% | M | ✅ shipped (§8.1–8.2) |
 | **2** | Registry scaling | §3.3 COW/sharded registry; §3.4 response mailbox | M | +10–25% | M | ✅ shipped (§8.4, §8.8) |
 | **3** | Inbox policy | §4.4, §4.7, §5-A3 (backpressure, drop, priority) — incl. making `WithInboxSize` real or removing it | M | latency stability | M | ✅ shipped (§8.7); §4.3/§4.6 also fixed |
 | **4** | Supervision & naming | §5 A1-A2 | L | — | L | ⚠ blocked on product decision (see §5-A2 caveat) |
 | **5** | Cluster hardening | §4.1 zeroconf→member registry + §5 A5 | L | (dist.) | H | open; ConsulProvider exists, opt-in only |
 
-**Recommended next (v1.3 — Phases 0–3 shipped, §3.4 done, §4.3–§4.7 fixed):**
-1. Remote delivery throughput: distributed bench can't drain ~2M msgs in 15s
-   (~80k received) — investigate stream-writer batching/flow control (§8.8).
-2. Phase 4/5 await product decisions (see §5-A2 caveat, §5-A5).
+**Recommended next (v1.3 — Phases 0–3 shipped, §3.4 done, §4.3–§4.7 fixed,
+remote delivery verified lossless):**
+1. Phase 4/5 await product decisions (see §5-A2 caveat, §5-A5).
 
 ---
 
@@ -455,9 +454,27 @@ reused channel. All actor tests pass under `-race`.
 
 **Phase 0 completed:** `_bench` supports `BENCH_ENGINES=1` single-engine local
 mode (~1.9M msg/s measured on this box, 0 deadletters, exact send==receive).
-The post-storm check now polls for count convergence (15s deadline) instead of
-sleeping a fixed 1s. **Known issue:** distributed mode still cannot drain large
-storms — with `BENCH_ENGINES=2` only ~80k of ~2.2M messages were received after
-15s, indicating remote (dRPC) delivery throughput or stream-writer batching is
-the bottleneck. This reproduces on unmodified master and is the top remaining
-performance investigation.
+The post-storm check now polls for count convergence (120s deadline) instead of
+sleeping a fixed 1s.
+
+**Remote delivery fixed (v1.3 continuation):** the distributed stall was **not**
+a dRPC/stream-writer throughput problem — it was two regressions introduced by
+the Phase 3 bounded-mailbox work, both causing silent message loss:
+
+1. `NewInbox(size, OverflowUnbounded)` overrode an *explicit* Unbounded policy
+   to Deadletter whenever `size > 0`. The remote `streamWriter` uses
+   `NewInbox(1024, OverflowUnbounded)` (1024 is a batch-size hint), so its inbox
+   silently deadlettered ~80% of traffic under load. Fix: the Deadletter
+   default now applies only when *no* policy argument is given
+   (`len(policies) == 0`); `newProcess` forwards `opts.Overflow` only when it
+   is non-zero so `WithInboxSize` keeps its Deadletter default.
+2. The stream **router** was spawned `WithInboxSize(1024*1024)` — a size that
+   was previously ignored. Once real, storms pushed its inbox past 1M pending
+   and the default Deadletter policy dropped ~57% of messages (bench showed
+   4.47M deadletters). Internal control-plane mailboxes must not drop, so the
+   router is now explicitly unbounded.
+
+Verified: `BENCH_ENGINES=2 BENCH_DURATION=5` — 8,614,929 sent == 8,614,929
+received, **0 deadletters**, ~1.7M msg/s sustained end-to-end. Focused repro
+tests (single-destination, 2000-actor, and bidirectional topologies) all drain
+completely with no loss.

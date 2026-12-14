@@ -82,8 +82,7 @@ func NewInbox(size int, policies ...OverflowPolicy) *Inbox {
 	overflow := OverflowUnbounded
 	if len(policies) > 0 {
 		overflow = policies[0]
-	}
-	if size > 0 && overflow == OverflowUnbounded {
+	} else if size > 0 {
 		overflow = OverflowDeadletter
 	}
 	maxPending := int64(size)
