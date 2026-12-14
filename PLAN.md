@@ -129,13 +129,15 @@ engine, a theoretical hot spot.
 **Fix:** striped sharded map (e.g. 64 shards by `pid.ID` hash) or an `atomic.Pointer`-based
 read-mostly table with copy-on-write. Given reads ≫ writes, **COW map** is lowest-latency.
 
-### 3.4 P2 — `Response` per request allocates a PID, channel and registry entry — ◐ PARTIAL
+### 3.4 P2 — `Response` per request allocates a PID, channel and registry entry — ✅ DONE
 
-> **Status (v1.3):** partially implemented. `response.go` now uses an atomic
-> sequence counter for mailbox IDs (no `rand.Intn` per request) and responses are
-> routed through the dedicated `responses` table, not the COW snapshot.
-> Still open: the request-id → waiter table (no registry `Processer` entry at all),
-> and `sync.Pool` reuse of `Response`/channel allocations.
+> **Status (v1.3):** implemented. Replies route through an engine-level
+> `waiters` table (`map[string]chan any` under `waitersMu`) instead of a
+> registry `Processer` entry — the registry `responses` table was removed.
+> `Response` structs are pooled via `sync.Pool`; the result channel stays
+> per-request fresh (pooling it would allow a stale in-flight reply to
+> poison a reused mailbox). Reply delivery is non-blocking, so duplicate
+> replies drop instead of stalling the responder.
 
 `actor/response.go:18` — each `Engine.Request` creates a `chan any`, a random `PID`, registers
 it in the registry, and removes it on `Result()`. For request-heavy workloads this is a
@@ -271,17 +273,17 @@ Uncovered during the audit. Separate from pure performance.
 
 | Phase | Focus | Activities | Effort | Est. single-engine perf | Risk | Status (v1.3) |
 |------|-------|-----------|--------|------------------------|------|---------------|
-| **0** | Bench correctness | Fix bench harness so THROUGHPUT reflects ONE engine; add listener. | S | baseline | L | ◐ micro-benchmarks added (`_bench/micro_test.go`); `main.go` still aggregates 10 engines |
+| **0** | Bench correctness | Fix bench harness so THROUGHPUT reflects ONE engine; add listener. | S | baseline | L | ✅ `BENCH_ENGINES=1` single-engine mode works (~1.9M msg/s local); drain-wait replaces fixed 1s sleep; distributed mode still can't drain large storms (§8.8) |
 | **1** | Hot path (alloc) | §3.1 middleware memoize; §3.2 lock-free inbox | M | +40–80% | M | ✅ shipped (§8.1–8.2) |
-| **2** | Registry scaling | §3.3 COW/sharded registry; §3.4 response mailbox | M | +10–25% | M | ✅ shipped (§8.4); §3.4 pooling/waiter-table still open |
+| **2** | Registry scaling | §3.3 COW/sharded registry; §3.4 response mailbox | M | +10–25% | M | ✅ shipped (§8.4, §8.8) |
 | **3** | Inbox policy | §4.4, §4.7, §5-A3 (backpressure, drop, priority) — incl. making `WithInboxSize` real or removing it | M | latency stability | M | ✅ shipped (§8.7); §4.3/§4.6 also fixed |
 | **4** | Supervision & naming | §5 A1-A2 | L | — | L | ⚠ blocked on product decision (see §5-A2 caveat) |
 | **5** | Cluster hardening | §4.1 zeroconf→member registry + §5 A5 | L | (dist.) | H | open; ConsulProvider exists, opt-in only |
 
-**Recommended next (v1.3 — Phases 1–3 shipped, §4.3/§4.6 fixed):**
-1. §3.4 remainder: response-object pooling + request-id waiter table.
-2. Phase 0 remainder: single-engine numbers in `make bench` (`main.go` still aggregates 10 engines).
-3. Phase 4/5 await product decisions (see §5-A2 caveat, §5-A5).
+**Recommended next (v1.3 — Phases 0–3 shipped, §3.4 done, §4.3–§4.7 fixed):**
+1. Remote delivery throughput: distributed bench can't drain ~2M msgs in 15s
+   (~80k received) — investigate stream-writer batching/flow control (§8.8).
+2. Phase 4/5 await product decisions (see §5-A2 caveat, §5-A5).
 
 ---
 
@@ -438,3 +440,24 @@ Tests: `TestInboxBounded{DropNewest,Deadletter,DropOldest,Block}`,
 `TestInboxUnboundedIgnoresSize`, `TestBoundedInboxDeadletterEvent` (end-to-end
 deadletter broadcast). Full suite passes under `-race`; micro-benchmarks unchanged
 (~78ns send, ~3.1µs ping).
+
+### 8.8 Request waiter table + bench harness (v1.3 continuation)
+
+**§3.4 completed:** `Engine` now owns a `waiters` table
+(`map[string]chan any` under `waitersMu`) for in-flight requests. `SendLocal`
+checks `pid.isResponse()` first and routes replies via `deliverResponse`
+(non-blocking; duplicate replies drop rather than stall the responder). A miss
+falls through to the registry so user actors with `response/` IDs stay
+reachable. The registry `responses` table/`respMu` was removed entirely.
+`Response` structs are pooled (`sync.Pool`); the result channel is allocated
+fresh per request — pooling it would let an in-flight reply land in a drained,
+reused channel. All actor tests pass under `-race`.
+
+**Phase 0 completed:** `_bench` supports `BENCH_ENGINES=1` single-engine local
+mode (~1.9M msg/s measured on this box, 0 deadletters, exact send==receive).
+The post-storm check now polls for count convergence (15s deadline) instead of
+sleeping a fixed 1s. **Known issue:** distributed mode still cannot drain large
+storms — with `BENCH_ENGINES=2` only ~80k of ~2.2M messages were received after
+15s, indicating remote (dRPC) delivery throughput or stream-writer batching is
+the bottleneck. This reproduces on unmodified master and is the top remaining
+performance investigation.

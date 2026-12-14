@@ -40,7 +40,6 @@ func BenchmarkLocalSend(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		e.Send(e.Registry.GetPID("counter", ""), &Message{})
-		_ = count
 	}
 }
 

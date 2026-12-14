@@ -86,6 +86,11 @@ func (e *Engine) randomActor() *actor.PID {
 	return e.actors[rand.Intn(len(e.actors))]
 }
 func (e *Engine) randomTargetEngine() *Engine {
+	// With a single engine there are no remote targets; fall back to the
+	// local engine so BENCH_ENGINES=1 measures the single-engine hot path.
+	if len(e.targetEngines) == 0 {
+		return e
+	}
 	return e.targetEngines[rand.Intn(len(e.targetEngines))]
 }
 
@@ -158,7 +163,13 @@ func (b *Benchmark) sendMessages(d time.Duration) error {
 		}()
 	}
 	wg.Wait()
-	time.Sleep(time.Millisecond * 1000) // wait for the messages to be delivered
+	// Wait for in-flight messages to be delivered. Remote (dRPC) delivery
+	// lags the send storm, so poll until counts match instead of sleeping
+	// a fixed interval.
+	drainDeadline := time.Now().Add(15 * time.Second)
+	for sendCount.Load() != receiveCount.Load() && time.Now().Before(drainDeadline) {
+		time.Sleep(100 * time.Millisecond)
+	}
 	// compare the global send count with the receive count
 	if sendCount.Load() != receiveCount.Load() {
 		return fmt.Errorf("send count and receive count does not match: %d != %d", sendCount.Load(), receiveCount.Load())
@@ -205,13 +216,18 @@ func benchmark() error {
 			}
 		}
 	}()
-	fmt.Printf("Send storm starting, will send for %v using %d workers\n", duration, senders)
+	mode := "distributed"
+	if engines == 1 {
+		mode = "single-engine (local sends)"
+	}
+	fmt.Printf("Send storm starting [%s], will send for %v using %d workers\n", mode, duration, senders)
 	err = benchmark.sendMessages(duration)
 	if err != nil {
 		return fmt.Errorf("failed to send messages: %w", err)
 	}
 	close(repCh)
 	fmt.Printf("Concurrent senders: %d messages sent %d, messages received %d - duration: %v\n", senders, sendCount.Load(), receiveCount.Load(), duration)
+	fmt.Printf("mode: %s\n", mode)
 	fmt.Printf("messages per second: %d\n", receiveCount.Load()/int64(duration.Seconds()))
 	fmt.Printf("deadletters: %d\n", deadLetters.Load())
 	return nil

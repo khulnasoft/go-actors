@@ -32,6 +32,8 @@ type Engine struct {
 	address     string
 	remote      Remoter
 	eventStream *PID
+	waitersMu   sync.RWMutex
+	waiters     map[string]chan any
 }
 
 // EngineConfig holds the configuration of the engine.
@@ -53,7 +55,7 @@ func (config EngineConfig) WithRemote(remote Remoter) EngineConfig {
 
 // NewEngine returns a new actor Engine given an EngineConfig.
 func NewEngine(config EngineConfig) (*Engine, error) {
-	e := &Engine{}
+	e := &Engine{waiters: make(map[string]chan any)}
 	e.Registry = newRegistry(e) // need to init the registry in case we want a custom deadletter
 	e.address = LocalLookupAddr
 	if config.remote != nil {
@@ -109,11 +111,41 @@ func (e *Engine) Address() string {
 // block until the deadline is exceeded or the response is being resolved.
 func (e *Engine) Request(pid *PID, msg any, timeout time.Duration) *Response {
 	resp := NewResponse(e, timeout)
-	e.Registry.registerResponse(resp)
+	e.registerResponse(resp.pid.ID, resp.result)
 
 	e.SendWithSender(pid, msg, resp.PID())
 
 	return resp
+}
+
+// registerResponse records a pending request mailbox so replies can be routed
+// without touching the actor registry.
+func (e *Engine) registerResponse(id string, ch chan any) {
+	e.waitersMu.Lock()
+	e.waiters[id] = ch
+	e.waitersMu.Unlock()
+}
+
+func (e *Engine) unregisterResponse(id string) {
+	e.waitersMu.Lock()
+	delete(e.waiters, id)
+	e.waitersMu.Unlock()
+}
+
+// deliverResponse routes a reply to a pending request mailbox. It returns true
+// if a waiter existed; duplicate replies to an already-full mailbox are dropped.
+func (e *Engine) deliverResponse(id string, msg any) bool {
+	e.waitersMu.RLock()
+	ch, ok := e.waiters[id]
+	e.waitersMu.RUnlock()
+	if !ok {
+		return false
+	}
+	select {
+	case ch <- msg:
+	default:
+	}
+	return true
 }
 
 // SendWithSender will send the given message to the given PID with the
@@ -255,6 +287,12 @@ func (e *Engine) sendPoisonPill(ctx context.Context, graceful bool, pid *PID) co
 // registry, the message will be sent to the DeadLetter process instead. If there is no deadletter
 // process registered, the function will panic.
 func (e *Engine) SendLocal(pid *PID, msg any, sender *PID) {
+	// Short-lived request mailboxes are resolved through the waiter table,
+	// not the actor registry. A miss falls through so a user actor whose ID
+	// happens to carry the response prefix remains reachable.
+	if pid.isResponse() && e.deliverResponse(pid.ID, msg) {
+		return
+	}
 	proc := e.Registry.get(pid)
 	if proc == nil {
 		// broadcast a deadLetter message
