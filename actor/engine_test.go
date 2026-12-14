@@ -81,6 +81,8 @@ func TestSendRepeat(t *testing.T) {
 	repeater := e.SendRepeat(pid, tick{}, time.Millisecond*2)
 	wg.Wait()
 	repeater.Stop()
+	// Stop must be idempotent: a second call must not panic.
+	repeater.Stop()
 }
 
 func TestRestartsMaxRestarts(t *testing.T) {

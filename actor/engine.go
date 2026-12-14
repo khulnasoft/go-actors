@@ -167,6 +167,7 @@ type SendRepeater struct {
 	msg      any
 	interval time.Duration
 	cancelch chan struct{}
+	stopOnce *sync.Once
 }
 
 func (sr SendRepeater) start() {
@@ -184,9 +185,11 @@ func (sr SendRepeater) start() {
 	}()
 }
 
-// Stop will stop the repeating message.
+// Stop will stop the repeating message. It is safe to call multiple times.
 func (sr SendRepeater) Stop() {
-	close(sr.cancelch)
+	sr.stopOnce.Do(func() {
+		close(sr.cancelch)
+	})
 }
 
 // SendRepeat will send the given message to the given PID each given interval.
@@ -200,6 +203,7 @@ func (e *Engine) SendRepeat(pid *PID, msg any, interval time.Duration) SendRepea
 		interval: interval,
 		msg:      msg,
 		cancelch: make(chan struct{}, 1),
+		stopOnce: new(sync.Once),
 	}
 	sr.start()
 	return sr

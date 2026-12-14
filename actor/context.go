@@ -6,6 +6,7 @@ import (
 	"math"
 	"math/rand"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/khulnasoft/goactors/safemap"
@@ -112,6 +113,7 @@ func (c *Context) SendRepeat(pid *PID, msg any, interval time.Duration) SendRepe
 		interval: interval,
 		msg:      msg,
 		cancelch: make(chan struct{}, 1),
+		stopOnce: new(sync.Once),
 	}
 	sr.start()
 	return sr

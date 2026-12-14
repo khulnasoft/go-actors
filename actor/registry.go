@@ -21,6 +21,7 @@ type registrySnapshot map[string]Processer
 type Registry struct {
 	mu        sync.Mutex
 	lookup    atomic.Pointer[registrySnapshot]
+	respMu    sync.RWMutex
 	responses map[string]Processer
 	engine    *Engine
 }
@@ -47,16 +48,20 @@ func (r *Registry) GetPID(kind, id string) *PID {
 
 // Remove removes the given PID from the registry.
 func (r *Registry) Remove(pid *PID) {
+	// Fast path: short-lived responses live in their own table and never
+	// touch the copy-on-write snapshot or its mutex.
+	if pid.isResponse() {
+		r.respMu.Lock()
+		if _, ok := r.responses[pid.ID]; ok {
+			delete(r.responses, pid.ID)
+			r.respMu.Unlock()
+			return
+		}
+		r.respMu.Unlock()
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	snap := *r.lookup.Load()
-	// Fast path: if the PID is a short-lived response, remove it there.
-	if pid.isResponse() {
-		if _, ok := r.responses[pid.ID]; ok {
-			delete(r.responses, pid.ID)
-			return
-		}
-	}
 	next := make(registrySnapshot, len(snap))
 	for k, v := range snap {
 		if k != pid.ID {
@@ -79,9 +84,9 @@ func (r *Registry) get(pid *PID) Processer {
 	}
 	if pid.isResponse() {
 		// short-lived requests are stored in the response table.
-		r.mu.Lock()
+		r.respMu.RLock()
 		proc, ok := r.responses[pid.ID]
-		r.mu.Unlock()
+		r.respMu.RUnlock()
 		if ok {
 			return proc
 		}
@@ -116,7 +121,7 @@ func (r *Registry) add(proc Processer) {
 // registerResponse registers a pending request so that its reply can be
 // routed to the response mailbox without touching the copy-on-write snapshot.
 func (r *Registry) registerResponse(proc Processer) {
-	r.mu.Lock()
+	r.respMu.Lock()
 	r.responses[proc.PID().ID] = proc
-	r.mu.Unlock()
+	r.respMu.Unlock()
 }
