@@ -27,11 +27,12 @@ Relevant environment variables:
 For Go-native micro-benchmarks of the local send/request paths see
 `micro_test.go` (`go test ./_bench -bench . -benchtime=1s`).
 
-> **Note:** in distributed mode the harness waits up to 15s after the storm
+> **Note:** in distributed mode the harness waits up to 120s after the storm
 > for in-flight messages to be delivered, then fails if send/receive counts
 > diverge. Remote (dRPC) delivery can lag far behind local sends — if the
 > check trips, reduce `BENCH_SENDERS`/`BENCH_DURATION` or use
-> `BENCH_ENGINES=1` for hot-path numbers.
+> `BENCH_ENGINES=1` for hot-path numbers. Per-engine receive counts and the
+> deadletter total are printed at the end.
 
 ## Profiling the benchmark
 

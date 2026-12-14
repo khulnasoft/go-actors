@@ -35,6 +35,7 @@ func newMonitor() actor.Receiver {
 
 type benchMarkActor struct {
 	internalMessageCount int64
+	recv                 *atomic.Int64
 }
 
 var (
@@ -54,6 +55,9 @@ func (b *benchMarkActor) Receive(ctx *actor.Context) {
 	case *Message:
 		b.internalMessageCount++
 		receiveCount.Add(1)
+		if b.recv != nil {
+			b.recv.Add(1)
+		}
 	case *Ping:
 		ctx.Respond(&Pong{})
 	}
@@ -61,6 +65,14 @@ func (b *benchMarkActor) Receive(ctx *actor.Context) {
 
 func newActor() actor.Receiver {
 	return &benchMarkActor{}
+}
+
+// newActorFor returns a producer whose actors count deliveries into the
+// given per-engine counter (in addition to the global receiveCount).
+func newActorFor(recv *atomic.Int64) actor.Producer {
+	return func() actor.Receiver {
+		return &benchMarkActor{recv: recv}
+	}
 }
 
 type Benchmark struct {
@@ -80,6 +92,7 @@ type Engine struct {
 	engine        *actor.Engine
 	targetEngines []*Engine
 	monitor       *actor.PID
+	recvCount     *atomic.Int64
 }
 
 func (e *Engine) randomActor() *actor.PID {
@@ -112,10 +125,11 @@ func (b *Benchmark) spawnEngines() error {
 		}
 		// spawn the monitor
 		b.engines[i] = &Engine{
-			engineID: i,
-			actors:   make([]*actor.PID, b.actorsPerEngine),
-			engine:   e,
-			monitor:  e.Spawn(newMonitor, "monitor"),
+			engineID:  i,
+			actors:    make([]*actor.PID, b.actorsPerEngine),
+			engine:    e,
+			monitor:   e.Spawn(newMonitor, "monitor"),
+			recvCount: &atomic.Int64{},
 		}
 
 	}
@@ -136,7 +150,7 @@ func (b *Benchmark) spawnActors() error {
 	for i := 0; i < b.engineCount; i++ {
 		for j := 0; j < b.actorsPerEngine; j++ {
 			id := fmt.Sprintf("engine-%d-actor-%d", i, j)
-			b.engines[i].actors[j] = b.engines[i].engine.Spawn(newActor, id)
+			b.engines[i].actors[j] = b.engines[i].engine.Spawn(newActorFor(b.engines[i].recvCount), id)
 		}
 	}
 	fmt.Printf("spawned %d actors per engine\n", b.actorsPerEngine)
@@ -230,6 +244,9 @@ func benchmark() error {
 	fmt.Printf("mode: %s\n", mode)
 	fmt.Printf("messages per second: %d\n", receiveCount.Load()/int64(duration.Seconds()))
 	fmt.Printf("deadletters: %d\n", deadLetters.Load())
+	for _, e := range benchmark.engines {
+		fmt.Printf("engine-%d received: %d\n", e.engineID, e.recvCount.Load())
+	}
 	return nil
 }
 

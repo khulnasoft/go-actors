@@ -2,12 +2,15 @@ package main
 
 import (
 	"fmt"
+	"net"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/khulnasoft/goactors/actor"
+	"github.com/khulnasoft/goactors/remote"
 )
 
 // counterActor counts how many *Message it processed.
@@ -59,6 +62,27 @@ func BenchmarkLocalSendDrop(b *testing.B) {
 
 var countBase atomic.Int64
 
+// latencySamples collects per-operation latencies and reports p50/p90/p99/p999
+// via testing.B ReportMetric. Sampling is capped to bound memory on long runs.
+const maxLatencySamples = 1 << 20
+
+func reportLatency(b *testing.B, samples []time.Duration) {
+	if len(samples) == 0 {
+		return
+	}
+	sorted := make([]time.Duration, len(samples))
+	copy(sorted, samples)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	pct := func(p float64) time.Duration {
+		idx := int(p * float64(len(sorted)-1))
+		return sorted[idx]
+	}
+	b.ReportMetric(float64(pct(0.50).Microseconds()), "p50-latency-us")
+	b.ReportMetric(float64(pct(0.90).Microseconds()), "p90-latency-us")
+	b.ReportMetric(float64(pct(0.99).Microseconds()), "p99-latency-us")
+	b.ReportMetric(float64(pct(0.999).Microseconds()), "p999-latency-us")
+}
+
 // BenchmarkLocalPing measures request/response latency (p99 shown by caller).
 func BenchmarkLocalPing(b *testing.B) {
 	e, err := actor.NewEngine(actor.NewEngineConfig())
@@ -66,8 +90,10 @@ func BenchmarkLocalPing(b *testing.B) {
 		b.Fatal(err)
 	}
 	pid := e.Spawn(newPingPong(), "pong")
+	samples := make([]time.Duration, 0, min(b.N, maxLatencySamples))
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
+		start := time.Now()
 		res, err := e.Request(pid, &Ping{}, time.Second).Result()
 		if err != nil {
 			b.Fatal(err)
@@ -75,7 +101,12 @@ func BenchmarkLocalPing(b *testing.B) {
 		if _, ok := res.(*Pong); !ok {
 			b.Fatalf("unexpected response: %T", res)
 		}
+		if len(samples) < cap(samples) {
+			samples = append(samples, time.Since(start))
+		}
 	}
+	b.StopTimer()
+	reportLatency(b, samples)
 }
 
 type pingPong struct{}
@@ -89,6 +120,58 @@ func (p *pingPong) Receive(ctx *actor.Context) {
 	case *Ping:
 		ctx.Respond(&Pong{})
 	}
+}
+
+// freeAddr returns a currently-unused localhost TCP port.
+func freeAddr(b *testing.B) string {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		b.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	return addr
+}
+
+// BenchmarkRemotePing measures request/response latency across the dRPC
+// remote path (two engines on localhost). Latency percentiles are reported
+// via ReportMetric.
+func BenchmarkRemotePing(b *testing.B) {
+	addr := freeAddr(b)
+
+	srvRemote := remote.New(addr, remote.NewConfig())
+	srv, err := actor.NewEngine(actor.NewEngineConfig().WithRemote(srvRemote))
+	if err != nil {
+		b.Fatal(err)
+	}
+	pid := srv.Spawn(newPingPong(), "pong")
+
+	cliRemote := remote.New(freeAddr(b), remote.NewConfig())
+	cli, err := actor.NewEngine(actor.NewEngineConfig().WithRemote(cliRemote))
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	// Wait for the stream writer to connect before timing.
+	time.Sleep(200 * time.Millisecond)
+
+	samples := make([]time.Duration, 0, min(b.N, maxLatencySamples))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		start := time.Now()
+		res, err := cli.Request(pid, &Ping{}, 5*time.Second).Result()
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, ok := res.(*Pong); !ok {
+			b.Fatalf("unexpected response: %T", res)
+		}
+		if len(samples) < cap(samples) {
+			samples = append(samples, time.Since(start))
+		}
+	}
+	b.StopTimer()
+	reportLatency(b, samples)
 }
 
 // BenchmarkConcurrentSenders measures throughput with N senders hitting one actor.

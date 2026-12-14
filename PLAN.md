@@ -478,3 +478,13 @@ Verified: `BENCH_ENGINES=2 BENCH_DURATION=5` — 8,614,929 sent == 8,614,929
 received, **0 deadletters**, ~1.7M msg/s sustained end-to-end. Focused repro
 tests (single-destination, 2000-actor, and bidirectional topologies) all drain
 completely with no loss.
+### 8.9 Bench harness latency metrics + profiling fix (v1.3 continuation)
+
+- `BenchmarkLocalPing` and new `BenchmarkRemotePing` (two-engine dRPC
+  request/reply on localhost) now report p50/p90/p99/p999 latency via
+  `testing.B.ReportMetric` (`*-latency-us` columns). Local ping p50 ≈ 7µs;
+  remote ping p50 ≈ 65µs on this box.
+- `make bench-profile` regex fixed (`BenchmarkGoactors` → `BenchmarkGoActors`);
+  it previously matched no benchmarks and produced empty profiles.
+- Storm bench prints a per-engine receive breakdown; drain deadline raised
+  to 120s for large storms; deadletter total included in the mismatch error.

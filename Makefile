@@ -22,6 +22,6 @@ bench:
 	go run ./_bench/.
 
 bench-profile:
-	go test -bench='^BenchmarkGoactors$$' -run=NONE -cpuprofile cpu.prof -memprofile mem.prof ./_bench
+	go test -bench='^BenchmarkGoActors$$' -run=NONE -cpuprofile cpu.prof -memprofile mem.prof ./_bench
 
 .PHONY: proto
