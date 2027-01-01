@@ -488,3 +488,48 @@ completely with no loss.
   it previously matched no benchmarks and produced empty profiles.
 - Storm bench prints a per-engine receive breakdown; drain deadline raised
   to 120s for large storms; deadletter total included in the mismatch error.
+
+## 9. Advanced Features — GitHub Issue Roadmap
+
+The following issue hierarchy turns the open advanced-feature themes into
+scoped, testable work. The top-level issues are epics; their child issues
+contain implementation requirements and acceptance criteria.
+
+### Recommended delivery order
+
+1. **Foundation:** [actor addressability and PID identity (#1)](https://github.com/envrs/go-actors/issues/1)
+   and [stash, priority mailboxes, and backpressure (#6)](https://github.com/envrs/go-actors/issues/6).
+   Resolve stable identity and mailbox semantics before building features on them.
+2. **Lifecycle and scheduling:** [supervision and actor lifecycle (#3)](https://github.com/envrs/go-actors/issues/3)
+   and [scheduling and timer abstraction (#9)](https://github.com/envrs/go-actors/issues/9).
+   Health checks are included under the lifecycle epic.
+3. **Distributed correctness:** [cluster discovery, leases, and membership (#11)](https://github.com/envrs/go-actors/issues/11)
+   before [cluster activation routing and rebalancing (#13)](https://github.com/envrs/go-actors/issues/13).
+   Placement policies depend on reliable membership and fencing.
+4. **Operations and transport:** [observability and diagnostics (#15)](https://github.com/envrs/go-actors/issues/15)
+   and [remote transport reliability (#17)](https://github.com/envrs/go-actors/issues/17).
+   Metrics should cover the actor, cluster, and remote behavior introduced above.
+5. **Regression prevention and adoption:** [benchmark, profiling, and performance CI (#19)](https://github.com/envrs/go-actors/issues/19)
+   and [public API, examples, and migration documentation (#21)](https://github.com/envrs/go-actors/issues/21).
+   Add benchmarks alongside each implementation; complete the CI gates and guides
+   as the APIs stabilize.
+
+### Issue index
+
+| Area | Epic | Implementation issue |
+|------|------|----------------------|
+| Addressability and PID identity | [#1](https://github.com/envrs/go-actors/issues/1) | [Named spawning and lookup #2](https://github.com/envrs/go-actors/issues/2) |
+| Supervision and lifecycle | [#3](https://github.com/envrs/go-actors/issues/3) | [Supervision policies #4](https://github.com/envrs/go-actors/issues/4); [health checks #5](https://github.com/envrs/go-actors/issues/5) |
+| Stash and backpressure | [#6](https://github.com/envrs/go-actors/issues/6) | [Stash/unstash #7](https://github.com/envrs/go-actors/issues/7); [priority lanes and cancellable blocking #8](https://github.com/envrs/go-actors/issues/8) |
+| Scheduling and timers | [#9](https://github.com/envrs/go-actors/issues/9) | [Timer wheel and timer APIs #10](https://github.com/envrs/go-actors/issues/10) |
+| Discovery and membership | [#11](https://github.com/envrs/go-actors/issues/11) | [Leases and stale-member fencing #12](https://github.com/envrs/go-actors/issues/12) |
+| Cluster activation | [#13](https://github.com/envrs/go-actors/issues/13) | [Activation routing policies #14](https://github.com/envrs/go-actors/issues/14) |
+| Observability | [#15](https://github.com/envrs/go-actors/issues/15) | [Prometheus metrics and diagnostics #16](https://github.com/envrs/go-actors/issues/16) |
+| Remote transport | [#17](https://github.com/envrs/go-actors/issues/17) | [Reconnect backoff and connection health #18](https://github.com/envrs/go-actors/issues/18) |
+| Performance CI | [#19](https://github.com/envrs/go-actors/issues/19) | [Regression gates and baselines #20](https://github.com/envrs/go-actors/issues/20) |
+| Documentation and migration | [#21](https://github.com/envrs/go-actors/issues/21) | [Advanced API docs and examples #22](https://github.com/envrs/go-actors/issues/22) |
+
+These are a proposed sequence, not release dates. Keep backward compatibility
+as the default; settle unresolved API semantics in the relevant epic before
+implementation, and add tests and benchmarks with each feature rather than
+waiting for the final phase.
