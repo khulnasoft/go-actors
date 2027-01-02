@@ -24,6 +24,16 @@ type dlactor struct {
 	wg    *sync.WaitGroup
 }
 
+type testMessageReceiver struct {
+	messages chan *TestMessage
+}
+
+func (r *testMessageReceiver) Receive(c *actor.Context) {
+	if msg, ok := c.Message().(*TestMessage); ok {
+		r.messages <- msg
+	}
+}
+
 func NewDlActor(wg *sync.WaitGroup, n int) actor.Producer {
 	return func() actor.Receiver {
 		return &dlactor{
@@ -123,6 +133,50 @@ func TestWithSender(t *testing.T) {
 
 	b.SendWithSender(pid, &TestMessage{Data: []byte("foo")}, senderPID)
 	wg.Wait()
+}
+
+func TestPIDIdentitySurvivesRemoteSerialization(t *testing.T) {
+	a, ra, err := makeRemoteEngine(getRandomLocalhostAddr())
+	require.NoError(t, err)
+	defer ra.Stop()
+	b, rb, err := makeRemoteEngine(getRandomLocalhostAddr())
+	require.NoError(t, err)
+	defer rb.Stop()
+
+	received := make(chan *TestMessage, 1)
+	pid, err := a.SpawnNamed(func() actor.Receiver {
+		return &testMessageReceiver{messages: received}
+	}, "worker", "stable")
+	require.NoError(t, err)
+
+	serialized, err := (ProtoSerializer{}).Serialize(pid)
+	require.NoError(t, err)
+	msg, err := (ProtoSerializer{}).Deserialize(serialized, "actor.PID")
+	require.NoError(t, err)
+	decoded := msg.(*actor.PID)
+	assert.Equal(t, pid.Address, decoded.Address)
+	assert.Equal(t, pid.ID, decoded.ID)
+	assert.Equal(t, pid.Uid, decoded.Uid)
+	assert.Equal(t, pid.Host, decoded.Host)
+	assert.Equal(t, pid.ProcessID, decoded.ProcessID)
+	assert.Equal(t, pid.Kind, decoded.Kind)
+
+	stale := pid.CloneVT()
+	stale.Uid += "-stale"
+	a.SendRemote(stale, &TestMessage{Data: []byte("stale")}, nil)
+	select {
+	case msg := <-received:
+		t.Fatalf("stale PID routed to replacement actor: %q", msg.Data)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	b.Send(pid, &TestMessage{Data: []byte("stable")})
+	select {
+	case msg := <-received:
+		assert.Equal(t, []byte("stable"), msg.Data)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for remotely delivered message")
+	}
 }
 
 func TestRequestResponse(t *testing.T) {

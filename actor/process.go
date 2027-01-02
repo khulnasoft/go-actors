@@ -43,6 +43,10 @@ type process struct {
 
 func newProcess(e *Engine, opts Opts) *process {
 	pid := NewPID(e.address, opts.Kind+pidSeparator+opts.ID)
+	pid.Uid = e.identityUID + pidSeparator + pid.ID
+	pid.Host = hostFromAddress(e.address)
+	pid.ProcessID = e.processID
+	pid.Kind = opts.Kind
 	ctx := newContext(opts.Context, e, pid)
 	// Only forward an explicit overflow policy; a zero-value (Unbounded)
 	// opts.Overflow lets NewInbox apply the bounded-mailbox Deadletter
