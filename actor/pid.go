@@ -69,6 +69,10 @@ func isReservedNamespace(kind string) bool {
 	}
 }
 
+func isProcessIdentity(uid string) bool {
+	return strings.Count(uid, pidSeparator) >= 4
+}
+
 func (pid *PID) Equals(other *PID) bool {
 	if pid == nil || other == nil {
 		return pid == other

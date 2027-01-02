@@ -161,6 +161,15 @@ func TestPIDIdentitySurvivesRemoteSerialization(t *testing.T) {
 	assert.Equal(t, pid.ProcessID, decoded.ProcessID)
 	assert.Equal(t, pid.Kind, decoded.Kind)
 
+	stale := pid.CloneVT()
+	stale.Uid += "-stale"
+	a.SendRemote(stale, &TestMessage{Data: []byte("stale")}, nil)
+	select {
+	case msg := <-received:
+		t.Fatalf("stale PID routed to replacement actor: %q", msg.Data)
+	case <-time.After(50 * time.Millisecond):
+	}
+
 	b.Send(pid, &TestMessage{Data: []byte("stable")})
 	select {
 	case msg := <-received:

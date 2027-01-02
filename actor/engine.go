@@ -342,6 +342,17 @@ func (e *Engine) sendPoisonPill(ctx context.Context, graceful bool, pid *PID) co
 // registry, the message will be sent to the DeadLetter process instead. If there is no deadletter
 // process registered, the function will panic.
 func (e *Engine) SendLocal(pid *PID, msg any, sender *PID) {
+	e.sendLocal(pid, msg, sender, false)
+}
+
+// SendRemote routes a message received from the remote transport. If both
+// identities are present, a stale PID cannot be routed to a replacement actor
+// that happens to reuse the same address and ID.
+func (e *Engine) SendRemote(pid *PID, msg any, sender *PID) {
+	e.sendLocal(pid, msg, sender, true)
+}
+
+func (e *Engine) sendLocal(pid *PID, msg any, sender *PID, verifyIdentity bool) {
 	// Short-lived request mailboxes are resolved through the waiter table,
 	// not the actor registry. A miss falls through so a user actor whose ID
 	// happens to carry the response prefix remains reachable.
@@ -351,6 +362,17 @@ func (e *Engine) SendLocal(pid *PID, msg any, sender *PID) {
 	proc := e.Registry.get(pid)
 	if proc == nil {
 		// broadcast a deadLetter message
+		e.BroadcastEvent(DeadLetterEvent{
+			Target:  pid,
+			Message: msg,
+			Sender:  sender,
+		})
+		return
+	}
+	if verifyIdentity &&
+		isProcessIdentity(pid.Uid) &&
+		isProcessIdentity(proc.PID().Uid) &&
+		pid.Uid != proc.PID().Uid {
 		e.BroadcastEvent(DeadLetterEvent{
 			Target:  pid,
 			Message: msg,
