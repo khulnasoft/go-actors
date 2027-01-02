@@ -65,6 +65,71 @@ func TestRegistryGetPID(t *testing.T) {
 	assert.True(t, pid.Equals(expectedPID2))
 }
 
+func TestSpawnNamedRejectsCollisionsAndSupportsLookup(t *testing.T) {
+	e, err := NewEngine(NewEngineConfig())
+	require.NoError(t, err)
+
+	pid, err := e.SpawnNamed(func() Receiver { return &tickReceiver{} }, "worker", "primary")
+	require.NoError(t, err)
+	require.NotNil(t, pid)
+	assert.Equal(t, "worker", pid.Kind)
+	assert.Equal(t, "worker/primary", pid.ID)
+	assert.NotEmpty(t, pid.Uid)
+	assert.NotEmpty(t, pid.Host)
+	assert.NotEmpty(t, pid.ProcessID)
+	assert.True(t, pid.Equals(e.Registry.Lookup("worker", "primary")))
+
+	collision, err := e.SpawnNamed(func() Receiver { return &tickReceiver{} }, "worker", "primary")
+	require.ErrorIs(t, err, ErrPIDCollision)
+	assert.Nil(t, collision)
+}
+
+func TestSpawnNamedRejectsReservedNamespaces(t *testing.T) {
+	e, err := NewEngine(NewEngineConfig())
+	require.NoError(t, err)
+
+	pid, err := e.SpawnNamed(func() Receiver { return &tickReceiver{} }, "response", "reply")
+	require.Error(t, err)
+	assert.Nil(t, pid)
+	assert.Nil(t, e.SpawnFunc(func(*Context) {}, "eventstream"))
+}
+
+func TestSpawnNamedConcurrentCollision(t *testing.T) {
+	e, err := NewEngine(NewEngineConfig())
+	require.NoError(t, err)
+
+	const goroutines = 32
+	results := make(chan error, goroutines)
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	for i := 0; i < goroutines; i++ {
+		go func() {
+			defer wg.Done()
+			pid, err := e.SpawnNamed(func() Receiver { return &tickReceiver{} }, "worker", "shared")
+			if err == nil && pid != nil {
+				results <- nil
+				return
+			}
+			results <- err
+		}()
+	}
+	wg.Wait()
+	close(results)
+
+	successes := 0
+	collisions := 0
+	for err := range results {
+		switch {
+		case err == nil:
+			successes++
+		case assert.ErrorIs(t, err, ErrPIDCollision):
+			collisions++
+		}
+	}
+	assert.Equal(t, 1, successes)
+	assert.Equal(t, goroutines-1, collisions)
+}
+
 func TestSendToNilPID(t *testing.T) {
 	e, _ := NewEngine(NewEngineConfig())
 	e.Send(nil, "foo")

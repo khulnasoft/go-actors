@@ -102,7 +102,7 @@ func (r *Remote) Start(e *actor.Engine) error {
 		},
 	})
 
-	r.streamRouterPID = r.engine.Spawn(
+	r.streamRouterPID = r.engine.SpawnInternal(
 		newStreamRouter(r.engine, r.config.TLSConfig, r.config.BuffSize),
 		// The router is internal control-plane: its inbox must stay
 		// unbounded so remote sends are never dropped under load.
