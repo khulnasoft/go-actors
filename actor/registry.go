@@ -1,11 +1,15 @@
 package actor
 
 import (
+	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 )
 
 const LocalLookupAddr = "local"
+
+var ErrPIDCollision = errors.New("actor PID already registered")
 
 // registrySnapshot is an immutable copy-on-write map of registered processes.
 // Readers load the current snapshot pointer and read from it lock-free;
@@ -41,6 +45,11 @@ func (r *Registry) GetPID(kind, id string) *PID {
 	return nil
 }
 
+// Lookup returns the process associated with kind and id.
+func (r *Registry) Lookup(kind, id string) *PID {
+	return r.GetPID(kind, id)
+}
+
 // Remove removes the given PID from the registry.
 func (r *Registry) Remove(pid *PID) {
 	r.mu.Lock()
@@ -74,14 +83,14 @@ func (r *Registry) getByID(id string) Processer {
 	return (*snap)[id]
 }
 
-func (r *Registry) add(proc Processer) {
+func (r *Registry) add(proc Processer) bool {
 	r.mu.Lock()
 	id := proc.PID().ID
 	snap := *r.lookup.Load()
 	if _, ok := snap[id]; ok {
 		r.mu.Unlock()
 		r.engine.BroadcastEvent(ActorDuplicateIdEvent{PID: proc.PID()})
-		return
+		return false
 	}
 	clone := make(registrySnapshot, len(snap)+1)
 	for k, v := range snap {
@@ -91,4 +100,25 @@ func (r *Registry) add(proc Processer) {
 	r.lookup.Store(&clone)
 	r.mu.Unlock()
 	proc.Start()
+	return true
+}
+
+func (r *Registry) addNamed(proc Processer) error {
+	r.mu.Lock()
+	id := proc.PID().ID
+	snap := *r.lookup.Load()
+	if _, ok := snap[id]; ok {
+		r.mu.Unlock()
+		r.engine.BroadcastEvent(ActorDuplicateIdEvent{PID: proc.PID()})
+		return fmt.Errorf("%w: %s", ErrPIDCollision, id)
+	}
+	clone := make(registrySnapshot, len(snap)+1)
+	for k, v := range snap {
+		clone[k] = v
+	}
+	clone[id] = proc
+	r.lookup.Store(&clone)
+	r.mu.Unlock()
+	proc.Start()
+	return nil
 }

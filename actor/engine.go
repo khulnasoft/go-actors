@@ -5,10 +5,14 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+var engineSequence atomic.Uint64
 
 // Remoter is an interface that abstract a remote that is tied to an engine.
 type Remoter interface {
@@ -30,6 +34,8 @@ type Receiver interface {
 type Engine struct {
 	Registry    *Registry
 	address     string
+	identityUID string
+	processID   string
 	remote      Remoter
 	eventStream *PID
 	waitersMu   sync.RWMutex
@@ -55,7 +61,10 @@ func (config EngineConfig) WithRemote(remote Remoter) EngineConfig {
 
 // NewEngine returns a new actor Engine given an EngineConfig.
 func NewEngine(config EngineConfig) (*Engine, error) {
-	e := &Engine{waiters: make(map[string]chan any)}
+	e := &Engine{
+		waiters:   make(map[string]chan any),
+		processID: strconv.Itoa(os.Getpid()),
+	}
 	e.Registry = newRegistry(e) // need to init the registry in case we want a custom deadletter
 	e.address = LocalLookupAddr
 	if config.remote != nil {
@@ -66,13 +75,59 @@ func NewEngine(config EngineConfig) (*Engine, error) {
 			return nil, fmt.Errorf("failed to start remote: %w", err)
 		}
 	}
-	e.eventStream = e.Spawn(newEventStream(), "eventstream")
+	e.identityUID = fmt.Sprintf("%s/%d/%d", e.processID, time.Now().UnixNano(), engineSequence.Add(1))
+	e.eventStream = e.spawnInternal(newEventStream(), engineNamespace)
 	return e, nil
 }
 
 // Spawn spawns a process that will producer by the given Producer and
 // can be configured with the given opts.
 func (e *Engine) Spawn(p Producer, kind string, opts ...OptFunc) *PID {
+	if isReservedNamespace(kind) {
+		e.BroadcastEvent(ActorDuplicateIdEvent{PID: NewPID(e.address, kind+pidSeparator+"reserved")})
+		return nil
+	}
+	return e.spawn(p, kind, opts...)
+}
+
+// SpawnNamed spawns an actor under a stable kind/name pair. It returns an
+// explicit collision error if that identity is already registered.
+func (e *Engine) SpawnNamed(p Producer, kind, name string, opts ...OptFunc) (*PID, error) {
+	if kind == "" {
+		return nil, fmt.Errorf("actor kind cannot be empty")
+	}
+	if name == "" {
+		return nil, fmt.Errorf("actor name cannot be empty")
+	}
+	if isReservedNamespace(kind) {
+		return nil, fmt.Errorf("actor kind %q is reserved", kind)
+	}
+	options := DefaultOpts(p)
+	options.Kind = kind
+	options.ID = name
+	for _, opt := range opts {
+		opt(&options)
+	}
+	if options.ID != name {
+		return nil, fmt.Errorf("named actor ID cannot be overridden")
+	}
+	proc := newProcess(e, options)
+	if err := e.Registry.addNamed(proc); err != nil {
+		return nil, err
+	}
+	return proc.PID(), nil
+}
+
+// SpawnInternal spawns engine-owned actors using reserved namespaces.
+func (e *Engine) SpawnInternal(p Producer, kind string, opts ...OptFunc) *PID {
+	return e.spawnInternal(p, kind, opts...)
+}
+
+func (e *Engine) spawnInternal(p Producer, kind string, opts ...OptFunc) *PID {
+	return e.spawn(p, kind, opts...)
+}
+
+func (e *Engine) spawn(p Producer, kind string, opts ...OptFunc) *PID {
 	options := DefaultOpts(p)
 	options.Kind = kind
 	for _, opt := range opts {

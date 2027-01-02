@@ -126,6 +126,22 @@ engine.Spawn(newFoo, "myactorname",
 )
 ```
 
+#### Named Actors
+
+Use `SpawnNamed` when an actor identity must be discoverable and collision-safe:
+
+```go
+pid, err := engine.SpawnNamed(newFoo, "worker", "primary")
+if err != nil {
+	return err
+}
+
+worker := engine.Registry.Lookup("worker", "primary")
+```
+
+Named spawn rejects duplicate kind/name pairs and reserved engine namespaces.
+Random-ID `Spawn` behavior remains unchanged.
+
 #### Stateless Function Actors
 
 ```go

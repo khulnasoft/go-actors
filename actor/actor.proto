@@ -5,6 +5,10 @@ option go_package = "github.com/khulnasoft/goactors/actor";
 message PID {
 	string address = 1;
 	string ID = 2;
+	string uid = 3;
+	string host = 4;
+	string processID = 5;
+	string kind = 6;
 }
 
 message Ping {
